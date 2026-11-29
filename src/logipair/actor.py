@@ -93,13 +93,14 @@ class _Arrived:
     """A real Windows HID arrival for this transport. Clears every failure history."""
 
     reason: str
+    confirmed: bool
 
 
 @dataclasses.dataclass(frozen=True)
 class _Switch:
     identity: str
     target_host: int
-    observed_at: float
+    deadline: float | None
     future: Future[SwitchResult]
 
 
@@ -167,9 +168,8 @@ class TransportActor(threading.Thread):
     def recover(self, reason: str) -> None:
         self._put(0, _Reconcile(self._paths, reason, True))
 
-    def device_arrived(self, reason: str) -> None:
-        """Windows saw this transport come back; no stale backoff may survive that."""
-        self._put(0, _Arrived(reason))
+    def device_arrived(self, reason: str, *, confirmed: bool = True) -> None:
+        self._put(0, _Arrived(reason, confirmed))
 
     def ensure_ready(self, reason: str) -> None:
         if self._ensure_queued.is_set() or self._stop_requested.is_set():
@@ -178,9 +178,11 @@ class TransportActor(threading.Thread):
         if not self._put(1, _Ensure(reason)):
             self._ensure_queued.clear()
 
-    def switch(self, identity: str, target_host: int, observed_at: float) -> Future[SwitchResult]:
+    def switch(
+        self, identity: str, target_host: int, observed_at: float, *, deadline: float | None = None
+    ) -> Future[SwitchResult]:
         future: Future[SwitchResult] = Future()
-        if self._stop_requested.is_set() or not self._put(0, _Switch(identity, target_host, observed_at, future)):
+        if self._stop_requested.is_set() or not self._put(0, _Switch(identity, target_host, deadline, future)):
             future.set_result(SwitchResult(False, "actor stopping or queue full", time.monotonic()))
         return future
 
@@ -195,12 +197,14 @@ class TransportActor(threading.Thread):
                 if self._stop_requested.is_set():
                     break
                 if REPORT_LONG not in self._handles:
-                    if self._ignored or self._suspended_while_away():
-                        self._wait_for_command(0.25)
+                    if self._ignored or self._suspended_while_away() or not self._paths:
+                        self._wait_for_command(None)
                         continue
-                    if time.monotonic() >= self._retry_at:
+                    remaining = self._retry_at - time.monotonic()
+                    if remaining > 0:
+                        self._wait_for_command(remaining)
+                    else:
                         self._connect()
-                    self._wait_for_command(0.05)
                     continue
                 self._poll_handles()
                 if time.monotonic() >= self._retry_at:
@@ -224,7 +228,7 @@ class TransportActor(threading.Thread):
             log.critical("Actor queue full pid=0x%04X command=%s", self.pid, type(command).__name__)
             return False
 
-    def _wait_for_command(self, timeout: float) -> None:
+    def _wait_for_command(self, timeout: float | None) -> None:
         try:
             item = self._queue.get(timeout=timeout)
         except queue.Empty:
@@ -247,7 +251,7 @@ class TransportActor(threading.Thread):
             self._on_reconcile(command)
             return
         if isinstance(command, _Arrived):
-            self._on_arrival(command.reason)
+            self._on_arrival(command.reason, command.confirmed)
             return
         if isinstance(command, _Ensure):
             self._ensure_queued.clear()
@@ -260,6 +264,8 @@ class TransportActor(threading.Thread):
                         self._initialize(device)
             return
         if isinstance(command, _Switch):
+            if not command.future.set_running_or_notify_cancel():
+                return
             try:
                 self._perform_switch(command)
             except Exception as error:
@@ -308,14 +314,18 @@ class TransportActor(threading.Thread):
         log.info("Active HID++ collection changed pid=0x%04X reason=%s", self.pid, command.reason)
         self._mark_transport_lost("active HID++ collection changed", bump_backoff=False)
 
-    def _on_arrival(self, reason: str) -> None:
+    def _on_arrival(self, reason: str, confirmed: bool) -> None:
         returning = self._retry_index or self._ignored or REPORT_LONG not in self._handles
+        if not confirmed and not returning:
+            return
         # A newer arrival always supersedes whatever retry was pending, including a
         # provisional one: reconnect must be attempted immediately, from a clean slate.
         self._retry_index = 0
         self._retry_at = 0.0
         self._ignored = False
         self._provisional_until = time.monotonic() + self._provisional_arrival_seconds
+        # An arrival for another interface does not prove that a live handle
+        # which just announced its departure now belongs to a new connection.
         self._clear_departure_grace("device arrival")
         self._clear_away("device arrival")
         if returning:
@@ -346,7 +356,7 @@ class TransportActor(threading.Thread):
                 _, _, command = self._queue.get_nowait()
             except queue.Empty:
                 return
-            if isinstance(command, _Switch) and not command.future.done():
+            if isinstance(command, _Switch) and command.future.set_running_or_notify_cancel():
                 command.future.set_result(SwitchResult(False, detail, time.monotonic()))
 
     def _select_paths(
@@ -417,6 +427,7 @@ class TransportActor(threading.Thread):
             connected_at = time.monotonic()
             provisional_ms = (connected_at - opened_at) * 1000
             for device in self._devices.values():
+                device.connection_generation += 1
                 self._connected_at[device.identity] = connected_at
                 self._ready_logged.discard(device.identity)
                 self._observer_logged.discard(device.identity)
@@ -450,6 +461,8 @@ class TransportActor(threading.Thread):
             away = self._departure_expected()
             state = DeviceState.EXPECTED_DISCONNECTED if away else DeviceState.RECOVERING
             for device in self._devices.values():
+                self._set_switch_capable(device, False)
+                self._set_observer_capable(device, False)
                 self._transition(device, state, None if quiet else str(error))
             if quiet and away:
                 log.debug("Expected disconnect pid=0x%04X detail=%s", self.pid, error)
@@ -521,7 +534,9 @@ class TransportActor(threading.Thread):
                 # expected, and no further discovery may be started on it.
                 self._mark_departure(device, "source", target)
                 if device.role is not None:
-                    self._controller.submit(HostChange(device.identity, device.role, target, observed_at))
+                    self._controller.submit(
+                        HostChange(device.identity, device.role, target, observed_at, device.connection_generation)
+                    )
             return
         if isinstance(report, ReportingChanged):
             if report.feature_index != device.feature_indexes.get(FEATURE_REPROG_CONTROLS_V4):
@@ -559,6 +574,7 @@ class TransportActor(threading.Thread):
         else:
             device.slot = event.slot
         self._by_slot[event.slot] = identity
+        device.connection_generation += 1
         self._connected_at[identity] = time.monotonic()
         self._ready_logged.discard(identity)
         self._initialize(device)
@@ -874,12 +890,16 @@ class TransportActor(threading.Thread):
         if self._stop_requested.is_set():
             command.future.set_result(SwitchResult(False, "actor stopping", time.monotonic()))
             return
+        if command.deadline is not None and time.monotonic() >= command.deadline:
+            command.future.set_result(SwitchResult(False, "intent expired", time.monotonic()))
+            return
         device = self._devices.get(command.identity)
         if device is None or not device.switch_capable or REPORT_LONG not in self._handles:
             command.future.set_result(SwitchResult(False, "peer not switch-capable", time.monotonic()))
             return
         feature_index = device.feature_indexes.get(FEATURE_CHANGE_HOST)
         if feature_index is None:
+            self._mark_transport_lost("CHANGE_HOST unavailable")
             command.future.set_result(SwitchResult(False, "CHANGE_HOST unavailable", time.monotonic()))
             return
         # Do not run status persistence before the P0 write. The controller records the
@@ -887,31 +907,31 @@ class TransportActor(threading.Thread):
         previous_state = device.state
         device.transition(DeviceState.SWITCHING)
         log.debug("State %s %s -> SWITCHING", device.identity, previous_state.value)
+        write_started_at = None
         try:
             handle = self._handles[REPORT_LONG]
             message = build_change_host(device.slot, feature_index, command.target_host)
+            write_started_at = time.monotonic()
             self._backend.write(handle, message, output_report=not self._receiver)
             wrote_at = time.monotonic()
             device.last_known_host = command.target_host + 1
             # CHANGE_HOST is fire-and-forget. A reply cannot be required after the peer leaves this host.
             device.transition(previous_state)
-            command.future.set_result(SwitchResult(True, "write completed", wrote_at))
+            command.future.set_result(SwitchResult(True, "write completed", wrote_at, write_started_at))
             # The mouse now leaves this host too. Off the hot path, after the future.
             self._mark_departure(device, "peer", command.target_host)
         except (KeyError, TransportError, ValueError) as error:
             wrote_at = time.monotonic()
-            expected = self._in_departure_grace(device)
-            self._set_switch_capable(device, False)
-            if not expected:
-                self._cache.invalidate(device.identity, "CHANGE_HOST write failed")
-            command.future.set_result(SwitchResult(False, str(error), wrote_at))
             self._mark_transport_lost(str(error))
+            command.future.set_result(SwitchResult(False, str(error), wrote_at, write_started_at))
 
     def _mark_transport_lost(self, reason: str, *, bump_backoff: bool = True) -> None:
         expected = self._departure_expected()
         self._close_handles()
         self._armed.clear()
         state = DeviceState.EXPECTED_DISCONNECTED if expected else DeviceState.RECOVERING
+        if not self._paths and not expected:
+            state = DeviceState.DISCONNECTED
         for device in self._devices.values():
             self._set_switch_capable(device, False)
             self._set_observer_capable(device, False)

@@ -1,5 +1,5 @@
 #define MyAppName "LogiPair"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "Fraisdo"
 #define MyAppExeName "LogiPair.exe"
 
@@ -27,16 +27,18 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 
 [Files]
 Source: "..\dist\LogiPair.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\LogiPairCLI.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\scripts\windows\install-task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\scripts\windows\remove-task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
-; Shipped alongside the executable so a future tray icon can reuse the same asset.
-Source: "..\assets\logipair.ico"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+Type: files; Name: "{group}\LogiPair Status.lnk"
+Type: files; Name: "{group}\LogiPair Diagnostics.lnk"
 
 [Icons]
-Name: "{group}\LogiPair Status"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--status"; IconFilename: "{app}\logipair.ico"
-Name: "{group}\LogiPair Diagnostics"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--diagnostics"; IconFilename: "{app}\logipair.ico"
+Name: "{group}\LogiPair"; Filename: "{app}\{#MyAppExeName}"
 
 [Run]
 Filename: "powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\install-task.ps1"" -ExePath ""{app}\{#MyAppExeName}"""; Flags: runhidden waituntilterminated

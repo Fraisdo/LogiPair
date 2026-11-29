@@ -10,11 +10,15 @@ import uuid
 from collections.abc import Callable
 from ctypes import wintypes
 
+from .tray import WindowsTray
+
 log = logging.getLogger(__name__)
 
 WM_CLOSE = 0x0010
 WM_DESTROY = 0x0002
 WM_TIMER = 0x0113
+WM_QUERYENDSESSION = 0x0011
+WM_ENDSESSION = 0x0016
 WM_DEVICECHANGE = 0x0219
 WM_POWERBROADCAST = 0x0218
 PBT_APMRESUMESUSPEND = 0x0007
@@ -74,9 +78,12 @@ class WNDCLASS(ctypes.Structure):
 
 
 class WindowsLifecycleWatcher(threading.Thread):
-    def __init__(self, callback: Callable[[str], None], *, resume_gap_seconds: float = 5.0) -> None:
+    def __init__(
+        self, callback: Callable[[str], None], *, tray: WindowsTray, resume_gap_seconds: float = 5.0
+    ) -> None:
         super().__init__(name="WindowsLifecycleWatcher", daemon=True)
         self._callback = callback
+        self._tray = tray
         self._resume_gap_seconds = resume_gap_seconds
         self._hwnd: int | None = None
         self._ready = threading.Event()
@@ -155,6 +162,7 @@ class WindowsLifecycleWatcher(threading.Thread):
         )
         if not self._hwnd:
             log.error("CreateWindowExW failed; lifecycle watcher unavailable")
+            user32.UnregisterClassW(class_name, instance)
             self._ready.set()
             return
         filter_value = DEV_BROADCAST_DEVICEINTERFACE()
@@ -167,6 +175,10 @@ class WindowsLifecycleWatcher(threading.Thread):
             DEVICE_NOTIFY_WINDOW_HANDLE,
         )
         user32.SetTimer(self._hwnd, 1, 1000, None)
+        try:
+            self._tray.attach(self._hwnd)
+        except Exception:
+            log.exception("Could not initialize notification icon")
         self._ready.set()
         message = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(message), 0, 0, 0) > 0:
@@ -182,6 +194,16 @@ class WindowsLifecycleWatcher(threading.Thread):
             ctypes.windll.user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
 
     def _wndproc(self, hwnd, message, wparam, lparam):
+        try:
+            if self._tray.handle_message(message, lparam):
+                return 0
+        except Exception:
+            log.exception("Notification icon message failed")
+        if message == WM_QUERYENDSESSION:
+            return 1
+        if message == WM_ENDSESSION and wparam:
+            self._safe_callback("session-end")
+            return 0
         if message == WM_POWERBROADCAST and wparam in (PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC):
             self._safe_callback("resume")
             return 1
@@ -194,12 +216,16 @@ class WindowsLifecycleWatcher(threading.Thread):
             self._last_tick = now
             if gap > self._resume_gap_seconds:
                 self._safe_callback("resume-gap")
+            self._tray.retry_registration()
             return 0
         if message == WM_CLOSE:
             ctypes.windll.user32.DestroyWindow(hwnd)
             return 0
         if message == WM_DESTROY:
-            ctypes.windll.user32.PostQuitMessage(0)
+            try:
+                self._tray.detach()
+            finally:
+                ctypes.windll.user32.PostQuitMessage(0)
             return 0
         return ctypes.windll.user32.DefWindowProcW(hwnd, message, wparam, lparam)
 

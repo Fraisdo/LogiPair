@@ -73,6 +73,7 @@ class DeviceRuntime:
     # The device announced it is on another host. No deadline: it stays true until
     # enumeration or a Windows arrival proves the device is back.
     away_expected: bool = False
+    connection_generation: int = 0
     last_error: str | None = None
     updated_at: float = dataclasses.field(default_factory=time.time)
     _lock: threading.RLock = dataclasses.field(default_factory=threading.RLock, repr=False, compare=False)
@@ -113,6 +114,7 @@ class HostChange:
     source_role: DeviceRole
     target_host: int
     observed_at: float
+    connection_generation: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -120,3 +122,4 @@ class SwitchResult:
     ok: bool
     detail: str
     write_at: float
+    write_started_at: float | None = None

@@ -8,9 +8,10 @@ This is a focused fork/rewrite of [CleverSwitch](https://github.com/MikalaiBarys
 ## Reliability contract
 
 - A `TransportActor` is the only thread allowed to open, read, write, reconnect, or close its HID handles.
-- Native hidapi operations, including enumeration, are additionally serialized process-wide.
+- Native enumeration, opening and closing are serialized process-wide. Reads and writes on different handles can run concurrently.
 - `PairController` handles one switch transaction at a time and never writes `CHANGE_HOST` back to the source.
-- A valid event remains a memory-only, latest-wins pending intent for up to three seconds while its peer reconnects.
+- A valid event remains a memory-only pending intent for up to three seconds. A newer press supersedes any older pending intent for the same peer.
+- While an intent waits, LogiPair scans for the missing transport about every 250 ms, including when Windows misses the arrival notification. The idle scan remains five seconds.
 - `switch_capable` is reached as soon as the live target, slot, and cached/verified `CHANGE_HOST` index are available; `READY` remains stricter.
 - `READY` means critical feature discovery succeeded and all MX Keys Easy-Switch CIDs received reporting ACKs.
 - Bluetooth writes use hidapi 0.15 `hid_send_output_report` (`HidD_SetOutputReport`); receiver writes use `hid_write`.
@@ -34,7 +35,7 @@ The reverse mouse → keyboard path is intentionally capability-driven. LogiPair
 
 ## Install
 
-Run `LogiPair-Setup-1.0.0.exe`. The per-user installer:
+Run `LogiPair-Setup-1.1.1.exe`. The per-user installer:
 
 - installs to `%LOCALAPPDATA%\Programs\LogiPair`;
 - creates the hidden per-user Scheduled Task `LogiPair` at logon;
@@ -46,12 +47,18 @@ Runtime data remains in `%LOCALAPPDATA%\LogiPair` so logs survive upgrades. See 
 
 Do not run another Easy-Switch forwarder (CleverSwitch or OpenLogi `host_switch_targets`) at the same time. Logi Options+ may remain running.
 
-## Diagnostics
+## Notification area and diagnostics
+
+Open **LogiPair** from the Start menu if you quit it earlier. It starts in the notification area without opening a console. Look for the icon near the Windows clock, including under the hidden-icons arrow. Hover to see the pair status. Click the icon to see the keyboard and mouse states, open the logs folder, export diagnostics or quit LogiPair.
+
+After a missed switch, choose **Export diagnostics ZIP**. File Explorer opens the local folder containing the ZIP, which includes the rotating logs and a snapshot of the live status. Send the ZIP with the approximate time and the Easy-Switch button number. Logs may contain device identifiers and local paths.
+
+Use the separate console executable for command-line views in PowerShell.
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\LogiPair\LogiPair.exe" --status
-& "$env:LOCALAPPDATA\Programs\LogiPair\LogiPair.exe" --diagnostics
-& "$env:LOCALAPPDATA\Programs\LogiPair\LogiPair.exe" --version
+& "$env:LOCALAPPDATA\Programs\LogiPair\LogiPairCLI.exe" --status
+& "$env:LOCALAPPDATA\Programs\LogiPair\LogiPairCLI.exe" --diagnostics
+& "$env:LOCALAPPDATA\Programs\LogiPair\LogiPairCLI.exe" --version
 ```
 
 Logs rotate as five files of up to 3 MB at `%LOCALAPPDATA%\LogiPair\logs\logipair.log`.
@@ -63,7 +70,7 @@ Get-ChildItem "$env:LOCALAPPDATA\LogiPair\logs\logipair.log*" |
   Compress-Archive -DestinationPath "$env:USERPROFILE\Desktop\LogiPair-logs.zip" -Force
 ```
 
-Each switch line includes source, zero-based target, peer, event-to-enqueue latency, event-to-write latency, and write result. Initialization logs also expose `connected_to_switch_capable_ms` and `connected_to_ready_ms`.
+Each switch result records the source, zero-based target, peer, queue latency, total latency and time spent in the HID write when available. A completed write means Windows accepted the HID output report. Initialization logs also expose `connected_to_switch_capable_ms` and `connected_to_ready_ms`.
 
 ## Build and test
 
@@ -73,6 +80,6 @@ Requirements: Windows 11, Python 3.10+, PowerShell, and Inno Setup 6.
 & .\scripts\windows\build.ps1
 ```
 
-The script creates an isolated venv, installs pinned build tools, downloads the official hidapi 0.15.0 Windows archive, verifies SHA-256 `D18C43EC9506A2F6D7FAA9C7E0A342C4B64FBAE521B71B5D4AC0777FD24DDA93`, runs lint/tests, builds the one-file EXE, smoke-tests it, and compiles the Inno installer. Outputs are written to `dist\` with `build-manifest.json` hashes.
+The script creates an isolated venv, installs pinned build tools, downloads the official hidapi 0.15.0 Windows archive, verifies SHA-256 `D18C43EC9506A2F6D7FAA9C7E0A342C4B64FBAE521B71B5D4AC0777FD24DDA93`, runs lint/tests, builds the tray and console executables, smoke-tests them, and compiles the Inno installer. Outputs are written to `dist\` with `build-manifest.json` hashes.
 
 The automated suite covers source exclusion, latest-wins pending intents and expiry, reverse routing, duplicate suppression, single-owner I/O, shutdown ordering, disconnect during switch, failed peer writes and bounded recovery, cached P0 preemption, READY-after-ACK, external flag removal, invalid cache recovery, malformed packets, receiver ownership, and 2,000 serialized switch transactions.

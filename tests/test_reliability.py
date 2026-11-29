@@ -197,7 +197,7 @@ def test_service_forwards_arrival_to_actors_present_in_enumeration(fake_backend,
         def update_paths(self, paths, reason, *, force=False):
             pass
 
-        def device_arrived(self, reason):
+        def device_arrived(self, reason, *, confirmed):
             arrivals.append(reason)
 
     key = next(iter(LogiPairService._group_paths(fake_backend.enumerate())))
@@ -1226,3 +1226,23 @@ def test_a_cold_connect_does_not_discard_reports_read_by_the_probe(fake_backend,
 
     assert fake_backend.change_writes(b"mouse")[0][1][4] == 2
     assert fake_backend.change_writes(b"kb") == []
+
+
+def test_pending_switch_rescans_for_peer_without_windows_arrival(fake_backend, tmp_path, monkeypatch):
+    fake_backend.add(b"kb", name="MX Keys", device_type=0)
+    service = LogiPairService(
+        tmp_path / "cache.json", tmp_path / "status.json", backend=fake_backend, poll_seconds=30
+    )
+    monkeypatch.setattr(service, "_lifecycle", _NoopWatcher())
+    thread = threading.Thread(target=service.run, daemon=True)
+    thread.start()
+    try:
+        wait_until(lambda: any(device.state == DeviceState.READY for device in service._controller.devices()))
+        fake_backend.inject(b"kb", notification(2, b"\x00\x01"))
+        wait_until(lambda: service._controller.pending_count == 1)
+        fake_backend.add(b"mouse", name="MX Anywhere 3S", device_type=3)
+        wait_until(lambda: len(fake_backend.change_writes(b"mouse")) == 1, timeout=2)
+    finally:
+        service.stop()
+        thread.join(timeout=5)
+    assert not thread.is_alive()

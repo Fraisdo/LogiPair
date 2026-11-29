@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import logging
 import queue
 import threading
@@ -15,7 +16,9 @@ log = logging.getLogger(__name__)
 
 
 class SwitchTarget(Protocol):
-    def switch(self, identity: str, target_host: int, observed_at: float) -> Future[SwitchResult]: ...
+    def switch(
+        self, identity: str, target_host: int, observed_at: float, *, deadline: float | None = None
+    ) -> Future[SwitchResult]: ...
 
     def ensure_ready(self, reason: str) -> None: ...
 
@@ -41,20 +44,25 @@ class PairController(threading.Thread):
         *,
         debounce_seconds: float = 0.4,
         pending_ttl_seconds: float = 3.0,
+        pending_changed=lambda: None,
     ) -> None:
         super().__init__(name="PairController", daemon=True)
-        self._queue: queue.Queue[HostChange | _PeerProgress | None] = queue.Queue(maxsize=4096)
+        self._queue: queue.PriorityQueue[tuple[int, int, HostChange | _PeerProgress | None]] = (
+            queue.PriorityQueue(maxsize=4096)
+        )
+        self._sequence = itertools.count()
         self._lock = threading.RLock()
         self._devices: dict[str, tuple[DeviceRuntime, SwitchTarget]] = {}
         self._by_role: dict[DeviceRole, str] = {}
         self._debounce_seconds = debounce_seconds
         self._pending_ttl_seconds = pending_ttl_seconds
-        self._last_event: tuple[str, int, float] | None = None
+        self._last_event: tuple[str, int, float, int] | None = None
         self._pending: dict[DeviceRole, _PendingSwitch] = {}
         self._progress_queued: set[DeviceRole] = set()
         self._stop_requested = threading.Event()
         self._health = PairHealth.DEGRADED
         self._status_changed = status_changed
+        self._pending_changed = pending_changed
 
     @property
     def health(self) -> PairHealth:
@@ -69,6 +77,11 @@ class PairController(threading.Thread):
     def pending_count(self) -> int:
         with self._lock:
             return len(self._pending)
+
+    def status(self) -> tuple[PairHealth, list[DeviceRuntime]]:
+        with self._lock:
+            selected = (self._selected(role) for role in DeviceRole)
+            return self._health, [device for device in selected if device is not None]
 
     def register(self, device: DeviceRuntime, target: SwitchTarget, *, publish_status: bool = True) -> None:
         if device.role is None:
@@ -140,7 +153,7 @@ class PairController(threading.Thread):
     def run(self) -> None:
         while not self._stop_requested.is_set():
             try:
-                command = self._queue.get(timeout=self._pending_timeout())
+                _, _, command = self._queue.get(timeout=self._pending_timeout())
             except queue.Empty:
                 self._expire_pending()
                 continue
@@ -161,17 +174,18 @@ class PairController(threading.Thread):
         if event.target_host not in VALID_HOSTS:
             log.warning("Rejected invalid target host %s from %s", event.target_host, event.source_identity)
             return
-        now = time.monotonic()
+        if time.monotonic() >= event.observed_at + self._pending_ttl_seconds:
+            log.warning("Switch expired in queue source=%s target=%d", event.source_identity, event.target_host)
+            return
         previous = self._last_event
         if (
             previous is not None
             and previous[0:2] == (event.source_identity, event.target_host)
-            and now - previous[2] < self._debounce_seconds
+            and previous[3] == event.connection_generation
+            and 0 <= event.observed_at - previous[2] < self._debounce_seconds
         ):
             log.debug("Duplicate switch suppressed source=%s target=%s", event.source_identity, event.target_host)
             return
-        self._last_event = (event.source_identity, event.target_host, now)
-
         peer_role = DeviceRole.MOUSE if event.source_role == DeviceRole.KEYBOARD else DeviceRole.KEYBOARD
         with self._lock:
             source = self._devices.get(event.source_identity)
@@ -180,8 +194,19 @@ class PairController(threading.Thread):
         if source is None:
             log.warning("Ignoring switch from unknown source=%s", event.source_identity)
             return
+        self._last_event = (
+            event.source_identity, event.target_host, event.observed_at, event.connection_generation
+        )
+        with self._lock:
+            previous_pending = self._pending.pop(peer_role, None)
+        if previous_pending is not None:
+            self._pending_changed()
+            log.info(
+                "Pending switch superseded peer=%s old_target=%d new_target=%d",
+                peer_role.value, previous_pending.event.target_host, event.target_host,
+            )
         if peer_entry is None:
-            log.warning(
+            log.info(
                 "Switch source=%s target=%d peer=%s result=pending-missing",
                 event.source_identity,
                 event.target_host,
@@ -195,7 +220,7 @@ class PairController(threading.Thread):
         if peer.identity == event.source_identity:
             raise AssertionError("source exclusion invariant violated")
         if not peer.switch_capable:
-            log.warning(
+            log.info(
                 "Switch source=%s target=%d peer=%s result=pending state=%s",
                 event.source_identity,
                 event.target_host,
@@ -215,61 +240,70 @@ class PairController(threading.Thread):
             raise AssertionError("source exclusion invariant violated")
 
         queued_at = time.monotonic()
-        future = actor.switch(peer.identity, event.target_host, event.observed_at)
+        deadline = event.observed_at + self._pending_ttl_seconds
+        if queued_at >= deadline:
+            log.warning("Switch expired before enqueue source=%s target=%d", event.source_identity, event.target_host)
+            return True
+        future = actor.switch(peer.identity, event.target_host, event.observed_at, deadline=deadline)
         try:
-            result = future.result(timeout=2.0)
+            result = future.result(timeout=min(2.0, deadline - queued_at))
         except TimeoutError:
-            log.error(
-                "Switch source=%s target=%d peer=%s result=timeout",
-                event.source_identity,
-                event.target_host,
-                peer.identity,
+            cancelled = future.cancel()
+            log.warning(
+                "Switch source=%s target=%d peer=%s result=%s",
+                event.source_identity, event.target_host, peer.identity,
+                "queue-timeout" if cancelled else "write-outcome-unknown",
             )
-            peer.switch_capable = False
-            peer.transition(DeviceState.RECOVERING, "switch write timeout")
-            actor.ensure_ready("switch timeout")
-            self.state_changed(peer)
-            return False
+            if cancelled:
+                actor.ensure_ready("switch queue timeout")
+                return False
+            # A native write already in progress can still succeed. Replaying it could
+            # switch a device which has already left and returned to this host.
+            future.add_done_callback(lambda completed: self._log_late_result(completed, peer.identity, event))
+            return True
 
         event_to_write_ms = (result.write_at - event.observed_at) * 1000
         enqueue_ms = (queued_at - event.observed_at) * 1000
+        native_write_ms = (
+            (result.write_at - result.write_started_at) * 1000 if result.write_started_at is not None else None
+        )
         log.info(
-            "Switch source=%s target=%d peer=%s event_to_enqueue_ms=%.2f event_to_write_ms=%.2f result=%s detail=%s",
+            "Switch source=%s target=%d peer=%s event_to_enqueue_ms=%.2f event_to_write_ms=%.2f "
+            "native_write_ms=%s result=%s detail=%s",
             event.source_identity,
             event.target_host,
             peer.identity,
             enqueue_ms,
             event_to_write_ms,
+            f"{native_write_ms:.2f}" if native_write_ms is not None else "n/a",
             "ok" if result.ok else "failed",
             result.detail,
         )
-        if not result.ok:
-            peer.switch_capable = False
-            peer.transition(DeviceState.RECOVERING, result.detail)
+        complete = result.ok or result.detail in {"intent expired", "actor stopping", "actor stopped"}
+        if not complete:
             actor.ensure_ready("peer write failed")
         self.state_changed(peer)
-        return result.ok
+        return complete
+
+    @staticmethod
+    def _log_late_result(future: Future[SwitchResult], peer: str, event: HostChange) -> None:
+        result = future.result()
+        log.info(
+            "Late switch completion source=%s target=%d peer=%s ok=%s detail=%s",
+            event.source_identity, event.target_host, peer, result.ok, result.detail,
+        )
 
     def _remember_pending(self, peer_role: DeviceRole, event: HostChange, *, attempts: int = 0) -> None:
+        if attempts >= 2:
+            log.warning("Pending switch exhausted retries peer=%s target=%d", peer_role.value, event.target_host)
+            return
+        expires_at = event.observed_at + self._pending_ttl_seconds
+        if time.monotonic() >= expires_at:
+            log.warning("Pending switch expired peer=%s target=%d", peer_role.value, event.target_host)
+            return
         with self._lock:
-            current = self._pending.get(peer_role)
-            if current is not None and (
-                current.event.source_identity,
-                current.event.target_host,
-            ) == (event.source_identity, event.target_host):
-                return
-            self._pending[peer_role] = _PendingSwitch(
-                event,
-                event.observed_at + self._pending_ttl_seconds,
-                attempts,
-            )
-        if current is not None:
-            log.info(
-                "Pending switch replaced peer=%s old_target=%d new_target=%d",
-                peer_role.value,
-                current.event.target_host,
-                event.target_host,
-            )
+            self._pending[peer_role] = _PendingSwitch(event, expires_at, attempts)
+        self._pending_changed()
         self._notify_progress(peer_role)
 
     def _try_pending(self, peer_role: DeviceRole) -> None:
@@ -281,22 +315,14 @@ class PairController(threading.Thread):
                 return
             if time.monotonic() >= pending.expires_at:
                 self._pending.pop(peer_role, None)
+                self._pending_changed()
                 log.warning("Pending switch expired peer=%s target=%d", peer_role.value, pending.event.target_host)
                 return
-            if pending.attempts >= 2:
-                return
             self._pending.pop(peer_role, None)
+        self._pending_changed()
         peer, actor = peer_entry
         if not self._execute_switch(pending.event, peer, actor):
-            with self._lock:
-                current = self._pending.get(peer_role)
-                if current is None and time.monotonic() < pending.expires_at:
-                    self._pending[peer_role] = _PendingSwitch(
-                        pending.event,
-                        pending.expires_at,
-                        pending.attempts + 1,
-                    )
-            actor.ensure_ready("pending switch attempt failed")
+            self._remember_pending(peer_role, pending.event, attempts=pending.attempts + 1)
 
     def _expire_pending(self) -> None:
         now = time.monotonic()
@@ -304,15 +330,17 @@ class PairController(threading.Thread):
             expired = [(role, item) for role, item in self._pending.items() if now >= item.expires_at]
             for role, _ in expired:
                 self._pending.pop(role, None)
+        if expired:
+            self._pending_changed()
         for role, item in expired:
             log.warning("Pending switch expired peer=%s target=%d", role.value, item.event.target_host)
 
-    def _pending_timeout(self) -> float:
+    def _pending_timeout(self) -> float | None:
         with self._lock:
             if not self._pending:
-                return 0.25
+                return None
             deadline = min(item.expires_at for item in self._pending.values())
-        return max(0.0, min(0.25, deadline - time.monotonic()))
+        return max(0.0, deadline - time.monotonic())
 
     def _notify_progress(self, role: DeviceRole) -> None:
         with self._lock:
@@ -324,21 +352,14 @@ class PairController(threading.Thread):
                 self._progress_queued.discard(role)
 
     def _put(self, command: HostChange | _PeerProgress | None) -> bool:
+        # Already-observed presses supersede a deferred replay in the queue.
+        priority = -1 if command is None else int(isinstance(command, _PeerProgress))
         try:
-            self._queue.put_nowait(command)
+            self._queue.put_nowait((priority, next(self._sequence), command))
             return True
         except queue.Full:
-            try:
-                dropped = self._queue.get_nowait()
-                if isinstance(dropped, _PeerProgress):
-                    with self._lock:
-                        self._progress_queued.discard(dropped.role)
-                log.error("Controller queue full; discarded oldest command type=%s", type(dropped).__name__)
-                self._queue.put_nowait(command)
-                return True
-            except (queue.Empty, queue.Full):
-                log.critical("Controller queue remained full; command rejected type=%s", type(command).__name__)
-                return False
+            log.critical("Controller queue full; command rejected type=%s", type(command).__name__)
+            return False
 
     def _selected(self, role: DeviceRole) -> DeviceRuntime | None:
         identity = self._by_role.get(role)

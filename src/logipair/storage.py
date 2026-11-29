@@ -61,14 +61,24 @@ class DeviceCache:
             "supported_flags": device.supported_flags,
         }
         with self._lock:
-            self._entries[device.identity] = entry
-            atomic_write_json(self.path, {"version": CACHE_SCHEMA_VERSION, "devices": self._entries})
+            if self._entries.get(device.identity) == entry:
+                return
+            entries = {**self._entries, device.identity: entry}
+            try:
+                atomic_write_json(self.path, {"version": CACHE_SCHEMA_VERSION, "devices": entries})
+            except OSError as error:
+                log.warning("Could not save device cache: %s", error)
+                return
+            self._entries = entries
         log.debug("Cached READY device %s (%s)", snapshot.get("name"), device.identity)
 
     def invalidate(self, identity: str, reason: str) -> None:
         with self._lock:
             if self._entries.pop(identity, None) is not None:
-                atomic_write_json(self.path, {"version": CACHE_SCHEMA_VERSION, "devices": self._entries})
+                try:
+                    atomic_write_json(self.path, {"version": CACHE_SCHEMA_VERSION, "devices": self._entries})
+                except OSError as error:
+                    log.warning("Could not persist device cache invalidation: %s", error)
         log.warning("Cache invalidated for %s: %s", identity, reason)
 
 
@@ -76,21 +86,33 @@ class StatusStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = threading.RLock()
+        self._published: dict[str, Any] | None = None
 
     def write(self, health: PairHealth, devices: list[DeviceRuntime], *, hidapi_version: str) -> None:
+        self.publish(self.build(health, devices, hidapi_version=hidapi_version))
+
+    @staticmethod
+    def build(health: PairHealth, devices: list[DeviceRuntime], *, hidapi_version: str) -> dict[str, Any]:
         roles: dict[str, dict[str, Any] | None] = {"keyboard": None, "mouse": None}
         for device in devices:
             if device.role is not None:
                 roles[device.role.value] = device.snapshot()
-        payload = {
+        return {
             "version": STATUS_SCHEMA_VERSION,
             "pair": health.value,
             "hidapi": hidapi_version,
             "keyboard": roles[DeviceRole.KEYBOARD.value],
             "mouse": roles[DeviceRole.MOUSE.value],
         }
+    def publish(self, payload: dict[str, Any]) -> None:
+        comparable = dict(payload)
+        for role in DeviceRole:
+            if device := comparable[role.value]:
+                comparable[role.value] = {key: value for key, value in device.items() if key != "updated_at"}
         with self._lock:
-            atomic_write_json(self.path, payload)
+            if comparable != self._published:
+                atomic_write_json(self.path, payload)
+                self._published = comparable
 
     def read(self) -> dict[str, Any] | None:
         try:

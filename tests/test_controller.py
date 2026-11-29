@@ -15,7 +15,7 @@ class StubActor:
         self.ensure_calls = []
         self.result = SwitchResult(True, "ok", time.monotonic())
 
-    def switch(self, identity, target_host, observed_at):
+    def switch(self, identity, target_host, observed_at, *, deadline=None):
         self.calls.append((identity, target_host, observed_at))
         future = Future()
         future.set_result(SwitchResult(self.result.ok, self.result.detail, time.monotonic()))
@@ -167,6 +167,13 @@ def test_failed_pending_switch_has_bounded_replay():
     keyboard, mouse = device("keyboard", DeviceRole.KEYBOARD), device("mouse", DeviceRole.MOUSE)
     actor = StubActor()
     actor.result = SwitchResult(False, "write failed", time.monotonic())
+    switch = actor.switch
+
+    def fail_switch(*args, **kwargs):
+        mouse.switch_capable = False
+        return switch(*args, **kwargs)
+
+    actor.switch = fail_switch
     controller.register(keyboard, StubActor())
     controller.register(mouse, actor)
     controller.start()
@@ -174,7 +181,7 @@ def test_failed_pending_switch_has_bounded_replay():
     wait_until(lambda: len(actor.calls) == 1 and controller.pending_count == 1)
     mouse.switch_capable = True
     controller.state_changed(mouse)
-    wait_until(lambda: len(actor.calls) == 2)
+    wait_until(lambda: len(actor.calls) == 2 and controller.pending_count == 0)
     mouse.switch_capable = True
     controller.state_changed(mouse)
     time.sleep(0.05)
@@ -211,3 +218,53 @@ def test_missing_peer_is_degraded_without_writing():
     controller.join()
     assert actor.calls == []
     assert states
+
+
+def test_ready_peer_receives_new_press_instead_of_older_pending_intent():
+    controller = PairController(lambda *_: None)
+    keyboard, mouse = device("keyboard", DeviceRole.KEYBOARD), device("mouse", DeviceRole.MOUSE)
+    mouse.switch_capable = False
+    actor = StubActor()
+    controller.register(keyboard, StubActor())
+    controller.register(mouse, actor)
+    try:
+        # Queue peer progress for the older intent before the new press.
+        controller._switch_pair(HostChange("keyboard", DeviceRole.KEYBOARD, 0, time.monotonic()))
+        mouse.switch_capable = True
+        controller.state_changed(mouse)
+        controller.submit(HostChange("keyboard", DeviceRole.KEYBOARD, 2, time.monotonic()))
+        controller.start()
+        wait_until(lambda: len(actor.calls) == 1)
+    finally:
+        controller.stop()
+        controller.join()
+    assert [call[1] for call in actor.calls] == [2]
+    assert controller.pending_count == 0
+
+
+def test_same_target_after_reconnect_is_a_new_press():
+    controller = PairController(lambda *_: None, debounce_seconds=1)
+    keyboard, mouse = device("keyboard", DeviceRole.KEYBOARD), device("mouse", DeviceRole.MOUSE)
+    actor = StubActor()
+    controller.register(keyboard, StubActor())
+    controller.register(mouse, actor)
+    now = time.monotonic()
+    controller._switch_pair(HostChange("keyboard", DeviceRole.KEYBOARD, 2, now, connection_generation=1))
+    controller._switch_pair(HostChange("keyboard", DeviceRole.KEYBOARD, 2, now + 0.01, connection_generation=2))
+    assert [call[1] for call in actor.calls] == [2, 2]
+
+
+def test_ambiguous_native_write_is_not_replayed():
+    controller = PairController(lambda *_: None, pending_ttl_seconds=0.05)
+    keyboard, mouse = device("keyboard", DeviceRole.KEYBOARD), device("mouse", DeviceRole.MOUSE)
+    actor = StubActor()
+    future = Future()
+    future.set_running_or_notify_cancel()
+    actor.switch = lambda *args, **kwargs: future
+    controller.register(keyboard, StubActor())
+    controller.register(mouse, actor)
+    controller._switch_pair(HostChange("keyboard", DeviceRole.KEYBOARD, 2, time.monotonic()))
+    assert controller.pending_count == 0
+    assert mouse.switch_capable
+    assert actor.ensure_calls == []
+    future.set_result(SwitchResult(True, "write completed", time.monotonic()))

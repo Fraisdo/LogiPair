@@ -45,11 +45,18 @@ try {
     }
     $iconPath = Join-Path $projectRoot 'assets\logipair.ico'
     if (-not (Test-Path -LiteralPath $iconPath)) { throw "application icon not found: $iconPath" }
-    & $pythonExe -m PyInstaller --noconfirm --clean --onefile --name LogiPair --paths src --icon $iconPath --add-binary "$dllPath;." src\logipair\__main__.py
-    if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed' }
+    & $pythonExe -m PyInstaller --noconfirm --clean --onefile --windowed --name LogiPair --paths src --icon $iconPath --add-data "$iconPath;." --add-binary "$dllPath;." src\logipair\tray_main.py
+    if ($LASTEXITCODE -ne 0) { throw 'PyInstaller tray build failed' }
+    & $pythonExe -m PyInstaller --noconfirm --onefile --console --name LogiPairCLI --paths src --icon $iconPath --add-data "$iconPath;." --add-binary "$dllPath;." src\logipair\__main__.py
+    if ($LASTEXITCODE -ne 0) { throw 'PyInstaller console build failed' }
+
+    # Verify the Windows GUI (2) and console (3) PE subsystems explicitly.
+    & $pythonExe -c "import pefile; assert pefile.PE(r'dist\LogiPair.exe').OPTIONAL_HEADER.Subsystem == 2; assert pefile.PE(r'dist\LogiPairCLI.exe').OPTIONAL_HEADER.Subsystem == 3"
+    if ($LASTEXITCODE -ne 0) { throw 'executable subsystem verification failed' }
     & $pythonExe (Join-Path $projectRoot 'scripts\verify_icon.py') (Join-Path $projectRoot 'dist\LogiPair.exe')
     if ($LASTEXITCODE -ne 0) { throw 'icon resource verification failed' }
-    & (Join-Path $projectRoot 'dist\LogiPair.exe') --version
+    $cli = Join-Path $projectRoot 'dist\LogiPairCLI.exe'
+    & $cli --version
     if ($LASTEXITCODE -ne 0) { throw 'binary smoke test failed' }
 
     if (-not $InnoCompiler) {
@@ -68,13 +75,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
 
     $exe = Join-Path $projectRoot 'dist\LogiPair.exe'
-    $installer = Join-Path $projectRoot 'dist\LogiPair-Setup-1.0.0.exe'
+    $installer = Join-Path $projectRoot 'dist\LogiPair-Setup-1.1.1.exe'
     $manifest = [ordered]@{
-        version = '1.0.0'
+        version = '1.1.1'
         python = (& $pythonExe --version 2>&1 | Out-String).Trim()
         hidapi = '0.15.0'
         executable = [ordered]@{ path = 'LogiPair.exe'; sha256 = (Get-FileHash $exe -Algorithm SHA256).Hash }
-        installer = [ordered]@{ path = 'LogiPair-Setup-1.0.0.exe'; sha256 = (Get-FileHash $installer -Algorithm SHA256).Hash }
+        cli = [ordered]@{ path = 'LogiPairCLI.exe'; sha256 = (Get-FileHash $cli -Algorithm SHA256).Hash }
+        installer = [ordered]@{ path = 'LogiPair-Setup-1.1.1.exe'; sha256 = (Get-FileHash $installer -Algorithm SHA256).Hash }
     }
     $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $projectRoot 'dist\build-manifest.json') -Encoding utf8
     Write-Host "[PASS] Installer: $installer"

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "logipair"
-version = "1.0.0"
+version = "1.1.1"
 description = "Reliable Windows-only Easy-Switch pairing for MX Keys and MX Anywhere 3S"
 requires-python = ">=3.10"
 license = "GPL-3.0-or-later"
@@ -30,7 +30,9 @@ addopts = "--tb=short --cov=logipair --cov-report=term-missing --cov-fail-under=
 branch = true
 omit = [
     "src/logipair/__main__.py",
+    "src/logipair/tray_main.py",
     "src/logipair/lifecycle.py",
+    "src/logipair/tray.py",
     "src/logipair/instance.py",
 ]
 

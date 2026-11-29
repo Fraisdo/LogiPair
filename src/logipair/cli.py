@@ -4,13 +4,16 @@ import argparse
 import json
 import logging
 import os
+import queue
 import signal
 import sys
-from logging.handlers import RotatingFileHandler
+from contextlib import contextmanager
+from logging.handlers import QueueHandler, QueueListener
 from pathlib import Path
 
 from . import __version__
 from .constants import APP_NAME
+from .diagnostics import DiagnosticLogHandler
 from .hidapi_backend import HidApiBackend
 from .instance import SingleInstance
 from .service import LogiPairService
@@ -35,22 +38,37 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def setup_logging(log_path: Path, *, background: bool, debug: bool) -> None:
+@contextmanager
+def setup_logging(log_path: Path, *, background: bool, debug: bool):
     log_path.parent.mkdir(parents=True, exist_ok=True)
     root = logging.getLogger()
-    root.handlers.clear()
+    level = root.level
+    previous_handlers = root.handlers[:]
     root.setLevel(logging.DEBUG if debug else logging.INFO)
     formatter = logging.Formatter(
         "%(asctime)s.%(msecs)03d %(levelname)-8s %(threadName)s %(name)s: %(message)s",
         "%Y-%m-%d %H:%M:%S",
     )
-    rotating = RotatingFileHandler(log_path, maxBytes=3 * 1024 * 1024, backupCount=4, encoding="utf-8")
+    rotating = DiagnosticLogHandler(log_path, maxBytes=3 * 1024 * 1024, backupCount=4, encoding="utf-8")
     rotating.setFormatter(formatter)
-    root.addHandler(rotating)
+    outputs = [rotating]
     if not background:
         console = logging.StreamHandler()
         console.setFormatter(formatter)
-        root.addHandler(console)
+        outputs.append(console)
+    messages = queue.SimpleQueue()
+    handler = QueueHandler(messages)
+    listener = QueueListener(messages, *outputs)
+    root.handlers[:] = [handler]
+    listener.start()
+    try:
+        yield
+    finally:
+        root.handlers[:] = previous_handlers
+        root.setLevel(level)
+        listener.stop()
+        for output in outputs:
+            output.close()
 
 
 def render_status(value: dict | None, *, diagnostics: bool, log_path: Path) -> str:
@@ -70,7 +88,7 @@ def render_status(value: dict | None, *, diagnostics: bool, log_path: Path) -> s
         if device.get("host") is not None:
             lines.append(f"Host: {device['host']}")
         lines.append("")
-    lines.append(f"Pair: {value.get('pair', 'DEGRADED')}")
+    lines.append(f"Pair: {value.get('pair', 'DEGRADED') if value.get('running', True) else 'STOPPED'}")
     lines.append(f"Log: {log_path}")
     return "\n".join(lines)
 
@@ -98,17 +116,15 @@ def main(argv: list[str] | None = None) -> int:
         print("LogiPair supports Windows only", file=sys.stderr)
         return 1
 
-    setup_logging(log_path, background=args.background, debug=args.debug)
     log = logging.getLogger(__name__)
     try:
         instance = SingleInstance()
     except RuntimeError as error:
-        log.warning("%s", error)
         if not args.background:
             print(error, file=sys.stderr)
         return 2
 
-    with instance:
+    with instance, setup_logging(log_path, background=args.background, debug=args.debug):
         try:
             service = LogiPairService(cache_path, status_path)
         except Exception:

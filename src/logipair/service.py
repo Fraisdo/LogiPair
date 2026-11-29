@@ -6,13 +6,21 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
+from . import __version__
 from .actor import TransportActor
-from .constants import LIFECYCLE_COALESCE_MAX_SECONDS, LIFECYCLE_COALESCE_SECONDS, V1_IGNORED_PIDS
+from .constants import (
+    HIDPP_USAGE_SHORT,
+    LIFECYCLE_COALESCE_MAX_SECONDS,
+    LIFECYCLE_COALESCE_SECONDS,
+    LONG_USAGES,
+    V1_IGNORED_PIDS,
+)
 from .controller import PairController
 from .hidapi_backend import HidApiBackend
 from .lifecycle import WindowsLifecycleWatcher
-from .model import HidPathInfo, PairHealth
+from .model import HidPathInfo
 from .storage import DeviceCache, StatusStore
+from .tray import WindowsTray
 
 log = logging.getLogger(__name__)
 
@@ -86,37 +94,59 @@ class LogiPairService:
         self._poll_seconds = poll_seconds
         self._wake = threading.Event()
         self._shutdown = threading.Event()
+        self._status_dirty = threading.Event()
+        self._resume_requested = threading.Event()
         self._actors: dict[str, TransportActor] = {}
         self._paths: dict[str, list[HidPathInfo]] = {}
-        self._controller = PairController(self._write_status)
-        self._lifecycle = WindowsLifecycleWatcher(self._on_lifecycle)
+        self._controller = PairController(self._status_changed, pending_changed=self._request_status)
+        self._tray = WindowsTray(status_path.parent, self.stop)
+        self._lifecycle = WindowsLifecycleWatcher(self._on_lifecycle, tray=self._tray)
         self._lifecycle_events = LifecycleCoalescer()
         self._backend_shutdown = False
 
     def run(self) -> None:
         self._controller.start()
         self._lifecycle.start()
-        self._write_status(PairHealth.DEGRADED, [])
-        log.info("LogiPair service started")
+        self._publish_status()
+        log.info("LogiPair %s service started", __version__)
         try:
             self._reconcile("startup")
             next_poll = time.monotonic() + self._poll_seconds
+            next_pending_poll = None
             while not self._shutdown.is_set():
-                self._wake.wait(self._wait_seconds(next_poll))
                 self._wake.clear()
-                if self._shutdown.is_set():
-                    break
+                if self._status_dirty.is_set():
+                    self._status_dirty.clear()
+                    self._publish_status()
+                if self._resume_requested.is_set():
+                    self._resume_requested.clear()
+                    for actor in self._actors.values():
+                        actor.recover("resume")
+                    self._reconcile("resume")
+                    next_poll = time.monotonic() + self._poll_seconds
                 batch = self._lifecycle_events.take()
+                now = time.monotonic()
+                pending = self._controller.pending_count > 0
                 if batch is not None:
                     self._reconcile(batch[0], arrival=batch[1])
-                    continue
-                if time.monotonic() >= next_poll:
-                    next_poll = time.monotonic() + self._poll_seconds
+                elif pending and (next_pending_poll is None or now >= next_pending_poll):
+                    self._reconcile("pending switch")
+                elif now >= next_poll:
                     self._reconcile("poll")
+                else:
+                    if not pending:
+                        next_pending_poll = None
+                    deadline = min(next_poll, next_pending_poll) if next_pending_poll is not None else next_poll
+                    self._wake.wait(self._wait_seconds(deadline))
+                    continue
+                now = time.monotonic()
+                next_poll = now + self._poll_seconds
+                next_pending_poll = now + 0.25 if pending else None
         finally:
             self._lifecycle.stop()
             self._lifecycle.join(timeout=3.0)
             self._shutdown_components()
+            self._publish_status(running=False)
 
     def stop(self) -> None:
         self._shutdown.set()
@@ -128,10 +158,12 @@ class LogiPairService:
         return remaining if due is None else min(due, remaining)
 
     def _on_lifecycle(self, reason: str) -> None:
+        if reason == "session-end":
+            self.stop()
+            return
         if reason.startswith("resume"):
             log.info("Windows lifecycle event: %s", reason)
-            for actor in list(self._actors.values()):
-                actor.recover(reason)
+            self._resume_requested.set()
             self._wake.set()
             return
         log.debug("Windows lifecycle event: %s", reason)
@@ -144,9 +176,13 @@ class LogiPairService:
         except Exception as error:
             log.warning("HID enumeration failed: %s", error)
             return
-        all_keys = set(groups) | set(self._actors)
-        for key in all_keys:
+        for key in groups.keys() | self._actors.keys():
             paths = groups.get(key, [])
+            usages = {path.usage for path in paths}
+            if not usages.intersection(LONG_USAGES) or (
+                key.startswith("receiver:") and HIDPP_USAGE_SHORT not in usages
+            ):
+                paths = []
             actor = self._actors.get(key)
             if actor is None and paths:
                 actor = TransportActor(paths[0].pid, paths, self._backend, self._controller, self._cache)
@@ -160,9 +196,9 @@ class LogiPairService:
                 self._paths[key] = paths
                 actor.update_paths(paths, reason)
             if arrival and paths:
-                # Enumeration confirms this transport is really back: no failure history
-                # from its absence may delay the reconnect.
-                actor.device_arrived(reason)
+                # Windows broadcasts arrivals for all HID interfaces, including other
+                # devices. Enumeration can still contain a live handle's old path.
+                actor.device_arrived(reason, confirmed=False)
 
     @staticmethod
     def _group_paths(paths: list[HidPathInfo]) -> dict[str, list[HidPathInfo]]:
@@ -184,9 +220,20 @@ class LogiPairService:
     def _path_set(paths: list[HidPathInfo]) -> set[bytes]:
         return {entry.path for entry in paths}
 
-    def _write_status(self, health, devices) -> None:
+    def _status_changed(self, _health, _devices) -> None:
+        self._request_status()
+
+    def _request_status(self) -> None:
+        self._status_dirty.set()
+        self._wake.set()
+
+    def _publish_status(self, *, running: bool = True) -> None:
+        health, devices = self._controller.status()
+        payload = self._status.build(health, devices, hidapi_version=self._backend.version)
+        payload.update(running=running, app_version=__version__, pending_switches=self._controller.pending_count)
+        self._tray.update(payload)
         try:
-            self._status.write(health, devices, hidapi_version=self._backend.version)
+            self._status.publish(payload)
         except OSError as error:
             log.warning("Could not write status: %s", error)
 
