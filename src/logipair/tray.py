@@ -7,9 +7,11 @@ import sys
 import threading
 from collections.abc import Callable
 from ctypes import wintypes
+from dataclasses import replace
 from pathlib import Path
 
 from .diagnostics import export_diagnostics
+from .edge import WindowsEdgeSwitch
 
 log = logging.getLogger(__name__)
 
@@ -29,10 +31,15 @@ TPM_NONOTIFY = 0x0080
 TPM_RETURNCMD = 0x0100
 
 MF_GRAYED = 1
+MF_CHECKED = 0x0008
+MF_POPUP = 0x0010
 MF_SEPARATOR = 0x0800
 MENU_LOGS = 1
 MENU_EXPORT = 2
 MENU_EXIT = 3
+MENU_EDGE_TOGGLE = 10
+EDGE_SIDES = {11: "left", 12: "right"}
+EDGE_CHANNELS = {21: 1, 22: 2, 23: 3}
 
 
 class _NotifyIconData(ctypes.Structure):
@@ -80,9 +87,10 @@ def _device_label(name: str, device: dict | None) -> str:
 class WindowsTray:
     """Explorer notification icon owned by the existing lifecycle window."""
 
-    def __init__(self, data_dir: Path, stop: Callable[[], None]) -> None:
+    def __init__(self, data_dir: Path, stop: Callable[[], None], *, edge: WindowsEdgeSwitch) -> None:
         self._data_dir = data_dir
         self._stop = stop
+        self._edge = edge
         self._status = {}
         self._hwnd = None
         self._added = False
@@ -195,6 +203,7 @@ class WindowsTray:
             ):
                 user32.AppendMenuW(menu, MF_GRAYED, 0, label)
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            self._append_edge_settings(menu)
             user32.AppendMenuW(menu, 0, MENU_LOGS, "Open logs folder")
             user32.AppendMenuW(menu, 0, MENU_EXPORT, "Export diagnostics ZIP")
             user32.AppendMenuW(menu, 0, MENU_EXIT, "Quit LogiPair")
@@ -215,6 +224,46 @@ class WindowsTray:
             threading.Thread(target=self._export, args=(status,), name="DiagnosticsExport", daemon=True).start()
         elif command == MENU_EXIT:
             self._stop()
+        elif command == MENU_EDGE_TOGGLE or command in EDGE_SIDES or command in EDGE_CHANNELS:
+            self._update_edge_setting(command)
+
+    def _append_edge_settings(self, menu) -> None:
+        user32 = self._user32
+        settings_menu = user32.CreatePopupMenu()
+        if not settings_menu:
+            return
+        if not user32.AppendMenuW(menu, MF_POPUP, settings_menu, "Settings"):
+            user32.DestroyMenu(settings_menu)
+            return
+        settings = self._edge.settings
+        toggle_flags = MF_CHECKED if settings.enabled else 0
+        if settings.channel is None:
+            toggle_flags |= MF_GRAYED
+        user32.AppendMenuW(settings_menu, toggle_flags, MENU_EDGE_TOGGLE, "Enable Ctrl + screen edge")
+        if settings.enabled and not self._edge.listening:
+            user32.AppendMenuW(settings_menu, MF_GRAYED, 0, "Screen edge input unavailable")
+        user32.AppendMenuW(settings_menu, MF_SEPARATOR, 0, None)
+        for command, side in EDGE_SIDES.items():
+            flags = MF_CHECKED if settings.side == side else 0
+            user32.AppendMenuW(settings_menu, flags, command, f"Other PC is on the {side}")
+        user32.AppendMenuW(settings_menu, MF_SEPARATOR, 0, None)
+        for command, channel in EDGE_CHANNELS.items():
+            flags = MF_CHECKED if settings.channel == channel else 0
+            user32.AppendMenuW(settings_menu, flags, command, f"Other PC uses Easy-Switch {channel}")
+
+    def _update_edge_setting(self, command: int) -> None:
+        settings = self._edge.settings
+        try:
+            if command == MENU_EDGE_TOGGLE:
+                settings = replace(settings, enabled=not settings.enabled)
+            elif command in EDGE_SIDES:
+                settings = replace(settings, side=EDGE_SIDES[command])
+            else:
+                settings = replace(settings, channel=EDGE_CHANNELS[command])
+            self._edge.configure(settings)
+        except (OSError, ValueError) as error:
+            log.warning("Could not update screen edge settings: %s", error)
+            self._user32.MessageBoxW(self._hwnd, str(error), "LogiPair settings", 0x10)
 
     def _export(self, status: dict) -> None:
         try:

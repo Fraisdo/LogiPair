@@ -47,7 +47,7 @@ def test_version_reports_bundled_hidapi(monkeypatch, tmp_path, capsys):
 
     monkeypatch.setattr(cli, "HidApiBackend", Backend)
     assert cli.main(["--version"]) == 0
-    assert "LogiPair 1.1.1; hidapi 0.15.0" in capsys.readouterr().out
+    assert "LogiPair 1.2.0; hidapi 0.15.0" in capsys.readouterr().out
 
 
 def test_normal_start_uses_single_instance_and_service(monkeypatch, tmp_path):

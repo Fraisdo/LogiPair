@@ -35,7 +35,7 @@ The reverse mouse → keyboard path is intentionally capability-driven. LogiPair
 
 ## Install
 
-Run `LogiPair-Setup-1.1.1.exe`. The per-user installer:
+Run `LogiPair-Setup-1.2.0.exe`. The per-user installer:
 
 - installs to `%LOCALAPPDATA%\Programs\LogiPair`;
 - creates the hidden per-user Scheduled Task `LogiPair` at logon;
@@ -50,6 +50,18 @@ Do not run another Easy-Switch forwarder (CleverSwitch or OpenLogi `host_switch_
 ## Notification area and diagnostics
 
 Open **LogiPair** from the Start menu if you quit it earlier. It starts in the notification area without opening a console. Look for the icon near the Windows clock, including under the hidden-icons arrow. Hover to see the pair status. Click the icon to see the keyboard and mouse states, open the logs folder, export diagnostics or quit LogiPair.
+
+### Ctrl + screen edge
+
+In the notification icon, open **Settings**. Choose the side of the other PC, select its Easy-Switch channel (1, 2 or 3), and turn on **Enable Ctrl + screen edge**. Settings apply immediately and are saved separately on each PC. The gesture is off until enabled.
+
+Hold **Ctrl** and move onto the configured outer edge of the Windows desktop. An internal border between two displays on the same PC never triggers it. For a personal PC on the left and two work displays in the middle and on the right, select **right** on the personal PC and **left** on the work PC. Windows should show the middle display on the left of the work desktop. Choose the destination channel on each PC to match the channel configured on both physical devices.
+
+LogiPair must be running on each PC for the gesture to work in both directions. It reads local Windows input and sends HID++ commands directly to the two devices. The gesture requires both devices to be able to switch, fires once per Ctrl hold and ignores dragging. If Ctrl appears held when you return to the departing PC, tap Ctrl once.
+
+This feature adapts [CleverSwitch edge switching](https://github.com/MikalaiBarysevich/CleverSwitch/pull/159) for the LogiPair pair controller.
+
+### Logs
 
 After a missed switch, choose **Export diagnostics ZIP**. File Explorer opens the local folder containing the ZIP, which includes the rotating logs and a snapshot of the live status. Send the ZIP with the approximate time and the Easy-Switch button number. Logs may contain device identifiers and local paths.
 

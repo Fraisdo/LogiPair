@@ -3,7 +3,7 @@
 ## Installation
 
 1. Exit CleverSwitch or any OpenLogi instance configured with `host_switch_targets`. Keep Logi Options+ running if desired.
-2. Run `LogiPair-Setup-1.1.1.exe` as the normal user.
+2. Run `LogiPair-Setup-1.2.0.exe` as the normal user.
 3. Confirm the per-user task exists:
 
    ```powershell

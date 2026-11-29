@@ -75,14 +75,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
 
     $exe = Join-Path $projectRoot 'dist\LogiPair.exe'
-    $installer = Join-Path $projectRoot 'dist\LogiPair-Setup-1.1.1.exe'
+    $installer = Join-Path $projectRoot 'dist\LogiPair-Setup-1.2.0.exe'
     $manifest = [ordered]@{
-        version = '1.1.1'
+        version = '1.2.0'
         python = (& $pythonExe --version 2>&1 | Out-String).Trim()
         hidapi = '0.15.0'
         executable = [ordered]@{ path = 'LogiPair.exe'; sha256 = (Get-FileHash $exe -Algorithm SHA256).Hash }
         cli = [ordered]@{ path = 'LogiPairCLI.exe'; sha256 = (Get-FileHash $cli -Algorithm SHA256).Hash }
-        installer = [ordered]@{ path = 'LogiPair-Setup-1.1.1.exe'; sha256 = (Get-FileHash $installer -Algorithm SHA256).Hash }
+        installer = [ordered]@{ path = 'LogiPair-Setup-1.2.0.exe'; sha256 = (Get-FileHash $installer -Algorithm SHA256).Hash }
     }
     $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $projectRoot 'dist\build-manifest.json') -Encoding utf8
     Write-Host "[PASS] Installer: $installer"

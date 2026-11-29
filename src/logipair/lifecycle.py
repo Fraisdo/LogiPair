@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Callable
 from ctypes import wintypes
 
+from .edge import DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, WM_INPUT, WindowsEdgeSwitch
 from .tray import WindowsTray
 
 log = logging.getLogger(__name__)
@@ -79,11 +80,17 @@ class WNDCLASS(ctypes.Structure):
 
 class WindowsLifecycleWatcher(threading.Thread):
     def __init__(
-        self, callback: Callable[[str], None], *, tray: WindowsTray, resume_gap_seconds: float = 5.0
+        self,
+        callback: Callable[[str], None],
+        *,
+        tray: WindowsTray,
+        edge: WindowsEdgeSwitch,
+        resume_gap_seconds: float = 5.0,
     ) -> None:
         super().__init__(name="WindowsLifecycleWatcher", daemon=True)
         self._callback = callback
         self._tray = tray
+        self._edge = edge
         self._resume_gap_seconds = resume_gap_seconds
         self._hwnd: int | None = None
         self._ready = threading.Event()
@@ -94,6 +101,9 @@ class WindowsLifecycleWatcher(threading.Thread):
     def run(self) -> None:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+        user32.SetThreadDpiAwarenessContext.argtypes = [wintypes.HANDLE]
+        user32.SetThreadDpiAwarenessContext.restype = wintypes.HANDLE
+        user32.SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
         kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
         kernel32.GetModuleHandleW.restype = wintypes.HMODULE
         user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASS)]
@@ -179,6 +189,10 @@ class WindowsLifecycleWatcher(threading.Thread):
             self._tray.attach(self._hwnd)
         except Exception:
             log.exception("Could not initialize notification icon")
+        try:
+            self._edge.attach(self._hwnd)
+        except OSError:
+            log.exception("Could not enable screen edge input")
         self._ready.set()
         message = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(message), 0, 0, 0) > 0:
@@ -194,6 +208,13 @@ class WindowsLifecycleWatcher(threading.Thread):
             ctypes.windll.user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
 
     def _wndproc(self, hwnd, message, wparam, lparam):
+        if message == WM_INPUT:
+            result = ctypes.windll.user32.DefWindowProcW(hwnd, message, wparam, lparam)
+            try:
+                self._edge.on_input()
+            except Exception:
+                log.exception("Screen edge input failed")
+            return result
         try:
             if self._tray.handle_message(message, lparam):
                 return 0
@@ -222,6 +243,10 @@ class WindowsLifecycleWatcher(threading.Thread):
             ctypes.windll.user32.DestroyWindow(hwnd)
             return 0
         if message == WM_DESTROY:
+            try:
+                self._edge.detach()
+            except OSError:
+                log.exception("Could not remove screen edge input")
             try:
                 self._tray.detach()
             finally:

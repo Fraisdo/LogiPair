@@ -7,6 +7,7 @@ import threading
 import time
 from concurrent.futures import Future, TimeoutError
 from dataclasses import dataclass
+from enum import Enum, auto
 from typing import Protocol
 
 from .constants import VALID_HOSTS
@@ -29,6 +30,19 @@ class _PeerProgress:
 
 
 @dataclass(frozen=True)
+class _EdgeSwitch:
+    target_host: int
+    observed_at: float
+    source_identity = "screen-edge"
+
+
+class _SwitchOutcome(Enum):
+    WRITTEN = auto()
+    RETRY = auto()
+    NO_REPLAY = auto()
+
+
+@dataclass(frozen=True)
 class _PendingSwitch:
     event: HostChange
     expires_at: float
@@ -47,7 +61,7 @@ class PairController(threading.Thread):
         pending_changed=lambda: None,
     ) -> None:
         super().__init__(name="PairController", daemon=True)
-        self._queue: queue.PriorityQueue[tuple[int, int, HostChange | _PeerProgress | None]] = (
+        self._queue: queue.PriorityQueue[tuple[int, int, HostChange | _EdgeSwitch | _PeerProgress | None]] = (
             queue.PriorityQueue(maxsize=4096)
         )
         self._sequence = itertools.count()
@@ -146,6 +160,10 @@ class PairController(threading.Thread):
         if not self._stop_requested.is_set():
             self._put(event)
 
+    def submit_edge(self, target_host: int, observed_at: float) -> None:
+        if not self._stop_requested.is_set():
+            self._put(_EdgeSwitch(target_host, observed_at))
+
     def stop(self) -> None:
         self._stop_requested.set()
         self._put(None)
@@ -164,6 +182,8 @@ class PairController(threading.Thread):
                     with self._lock:
                         self._progress_queued.discard(command.role)
                     self._try_pending(command.role)
+                elif isinstance(command, _EdgeSwitch):
+                    self._switch_from_edge(command)
                 else:
                     self._switch_pair(command)
             except Exception:
@@ -232,10 +252,36 @@ class PairController(threading.Thread):
             self.state_changed(peer)
             return
 
-        if not self._execute_switch(event, peer, actor):
+        if self._execute_switch(event, peer, actor) is _SwitchOutcome.RETRY:
             self._remember_pending(peer_role, event, attempts=1)
 
-    def _execute_switch(self, event: HostChange, peer: DeviceRuntime, actor: SwitchTarget) -> bool:
+    def _switch_from_edge(self, event: _EdgeSwitch) -> None:
+        if (
+            event.target_host not in VALID_HOSTS
+            or self._stop_requested.is_set()
+            or time.monotonic() >= event.observed_at + self._pending_ttl_seconds
+        ):
+            return
+        with self._lock:
+            mouse = self._devices.get(self._by_role.get(DeviceRole.MOUSE, ""))
+            keyboard = self._devices.get(self._by_role.get(DeviceRole.KEYBOARD, ""))
+            if mouse is None or keyboard is None or any(
+                not device.switch_capable or device.away_expected for device, _ in (mouse, keyboard)
+            ):
+                log.info("Screen edge switch skipped target=%d reason=pair not switch-capable", event.target_host)
+                return
+            had_pending = bool(self._pending)
+            self._pending.clear()
+        if had_pending:
+            self._pending_changed()
+        # Send the mouse first. If its write fails or times out, keep the keyboard
+        # local so the physical Easy-Switch buttons are still available for recovery.
+        if self._execute_switch(event, *mouse) is _SwitchOutcome.WRITTEN and not self._stop_requested.is_set():
+            self._execute_switch(event, *keyboard)
+
+    def _execute_switch(
+        self, event: HostChange | _EdgeSwitch, peer: DeviceRuntime, actor: SwitchTarget
+    ) -> _SwitchOutcome:
         if peer.identity == event.source_identity:
             raise AssertionError("source exclusion invariant violated")
 
@@ -243,7 +289,7 @@ class PairController(threading.Thread):
         deadline = event.observed_at + self._pending_ttl_seconds
         if queued_at >= deadline:
             log.warning("Switch expired before enqueue source=%s target=%d", event.source_identity, event.target_host)
-            return True
+            return _SwitchOutcome.NO_REPLAY
         future = actor.switch(peer.identity, event.target_host, event.observed_at, deadline=deadline)
         try:
             result = future.result(timeout=min(2.0, deadline - queued_at))
@@ -256,11 +302,11 @@ class PairController(threading.Thread):
             )
             if cancelled:
                 actor.ensure_ready("switch queue timeout")
-                return False
+                return _SwitchOutcome.RETRY
             # A native write already in progress can still succeed. Replaying it could
             # switch a device which has already left and returned to this host.
             future.add_done_callback(lambda completed: self._log_late_result(completed, peer.identity, event))
-            return True
+            return _SwitchOutcome.NO_REPLAY
 
         event_to_write_ms = (result.write_at - event.observed_at) * 1000
         enqueue_ms = (queued_at - event.observed_at) * 1000
@@ -279,14 +325,18 @@ class PairController(threading.Thread):
             "ok" if result.ok else "failed",
             result.detail,
         )
-        complete = result.ok or result.detail in {"intent expired", "actor stopping", "actor stopped"}
-        if not complete:
+        if result.ok:
+            outcome = _SwitchOutcome.WRITTEN
+        elif result.detail in {"intent expired", "actor stopping", "actor stopped"}:
+            outcome = _SwitchOutcome.NO_REPLAY
+        else:
             actor.ensure_ready("peer write failed")
+            outcome = _SwitchOutcome.RETRY
         self.state_changed(peer)
-        return complete
+        return outcome
 
     @staticmethod
-    def _log_late_result(future: Future[SwitchResult], peer: str, event: HostChange) -> None:
+    def _log_late_result(future: Future[SwitchResult], peer: str, event: HostChange | _EdgeSwitch) -> None:
         result = future.result()
         log.info(
             "Late switch completion source=%s target=%d peer=%s ok=%s detail=%s",
@@ -321,7 +371,7 @@ class PairController(threading.Thread):
             self._pending.pop(peer_role, None)
         self._pending_changed()
         peer, actor = peer_entry
-        if not self._execute_switch(pending.event, peer, actor):
+        if self._execute_switch(pending.event, peer, actor) is _SwitchOutcome.RETRY:
             self._remember_pending(peer_role, pending.event, attempts=pending.attempts + 1)
 
     def _expire_pending(self) -> None:
@@ -351,7 +401,7 @@ class PairController(threading.Thread):
             with self._lock:
                 self._progress_queued.discard(role)
 
-    def _put(self, command: HostChange | _PeerProgress | None) -> bool:
+    def _put(self, command: HostChange | _EdgeSwitch | _PeerProgress | None) -> bool:
         # Already-observed presses supersede a deferred replay in the queue.
         priority = -1 if command is None else int(isinstance(command, _PeerProgress))
         try:

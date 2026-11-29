@@ -16,6 +16,7 @@ from .constants import (
     V1_IGNORED_PIDS,
 )
 from .controller import PairController
+from .edge import WindowsEdgeSwitch
 from .hidapi_backend import HidApiBackend
 from .lifecycle import WindowsLifecycleWatcher
 from .model import HidPathInfo
@@ -99,8 +100,11 @@ class LogiPairService:
         self._actors: dict[str, TransportActor] = {}
         self._paths: dict[str, list[HidPathInfo]] = {}
         self._controller = PairController(self._status_changed, pending_changed=self._request_status)
-        self._tray = WindowsTray(status_path.parent, self.stop)
-        self._lifecycle = WindowsLifecycleWatcher(self._on_lifecycle, tray=self._tray)
+        self._edge = WindowsEdgeSwitch(
+            status_path.with_name("edge-switch.json"), self._controller.submit_edge, self._request_status
+        )
+        self._tray = WindowsTray(status_path.parent, self.stop, edge=self._edge)
+        self._lifecycle = WindowsLifecycleWatcher(self._on_lifecycle, tray=self._tray, edge=self._edge)
         self._lifecycle_events = LifecycleCoalescer()
         self._backend_shutdown = False
 
@@ -230,7 +234,12 @@ class LogiPairService:
     def _publish_status(self, *, running: bool = True) -> None:
         health, devices = self._controller.status()
         payload = self._status.build(health, devices, hidapi_version=self._backend.version)
-        payload.update(running=running, app_version=__version__, pending_switches=self._controller.pending_count)
+        payload.update(
+            running=running,
+            app_version=__version__,
+            pending_switches=self._controller.pending_count,
+            edge_switch=self._edge.status(),
+        )
         self._tray.update(payload)
         try:
             self._status.publish(payload)

@@ -5,7 +5,7 @@ from concurrent.futures import Future
 
 from conftest import wait_until
 
-from logipair.controller import PairController
+from logipair.controller import PairController, _EdgeSwitch
 from logipair.model import DeviceRole, DeviceRuntime, DeviceState, HostChange, SwitchResult
 
 
@@ -268,3 +268,41 @@ def test_ambiguous_native_write_is_not_replayed():
     assert mouse.switch_capable
     assert actor.ensure_calls == []
     future.set_result(SwitchResult(True, "write completed", time.monotonic()))
+
+
+def test_edge_switch_sends_mouse_then_keyboard_to_same_channel():
+    writes = []
+
+    class RecordedActor(StubActor):
+        def switch(self, identity, target_host, observed_at, *, deadline=None):
+            writes.append((identity, target_host))
+            return super().switch(identity, target_host, observed_at, deadline=deadline)
+
+    controller = PairController(lambda *_: None)
+    controller.register(device("keyboard", DeviceRole.KEYBOARD), RecordedActor())
+    controller.register(device("mouse", DeviceRole.MOUSE), RecordedActor())
+    controller.start()
+    try:
+        controller.submit_edge(2, time.monotonic())
+        wait_until(lambda: len(writes) == 2)
+    finally:
+        controller.stop()
+        controller.join()
+    assert writes == [("mouse", 2), ("keyboard", 2)]
+
+
+def test_edge_switch_leaves_keyboard_local_if_mouse_is_unavailable_or_write_fails():
+    controller = PairController(lambda *_: None)
+    keyboard_actor, mouse_actor = StubActor(), StubActor()
+    controller.register(device("keyboard", DeviceRole.KEYBOARD), keyboard_actor)
+    mouse = device("mouse", DeviceRole.MOUSE)
+    controller.register(mouse, mouse_actor)
+    mouse.switch_capable = False
+    controller._switch_from_edge(_EdgeSwitch(0, time.monotonic()))
+    assert mouse_actor.calls == []
+    mouse.switch_capable = True
+    mouse_actor.result = SwitchResult(False, "write failed", time.monotonic())
+    controller._switch_from_edge(_EdgeSwitch(0, time.monotonic()))
+    assert len(mouse_actor.calls) == 1
+    assert keyboard_actor.calls == []
+    assert controller.pending_count == 0
